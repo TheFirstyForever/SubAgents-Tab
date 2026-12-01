@@ -1,0 +1,42 @@
+// subagents-tab backend: reads Devin's local sessions.db and streams subagent
+// activity over NDJSON JSON-RPC on stdin/stdout. See docs/daemon-protocol.md.
+//
+// stdout carries ONLY protocol lines; all logging goes to stderr.
+
+mod db;
+mod rpc;
+mod watcher;
+
+use serde_json::json;
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() {
+    eprintln!(
+        "[subagents-tab] starting; db={} (exists={})",
+        db::db_path().display(),
+        db::db_path().exists()
+    );
+
+    // single writer for everything that goes to stdout
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(rpc::stdout_loop(out_rx));
+
+    // optional ready handshake: first protocol line, per daemon-protocol.md §5
+    let ready = json!({
+        "jsonrpc": "2.0",
+        "method": "ready",
+        "params": { "name": "subagents-tab", "version": "0.1.0" },
+    });
+    let _ = out_tx.send(ready.to_string());
+
+    // fs watcher + scanner: pushes subagents:update notifications
+    let scanner = tokio::spawn(watcher::run(out_tx.clone()));
+
+    // stdin request loop in the main task; when it ends (stdin closed) we exit promptly
+    rpc::stdin_loop(out_tx).await;
+
+    scanner.abort();
+    writer.abort();
+    eprintln!("[subagents-tab] exited");
+}
