@@ -4,6 +4,7 @@
 // stdout carries ONLY protocol lines; all logging goes to stderr.
 
 mod db;
+mod live;
 mod rpc;
 mod watcher;
 
@@ -30,11 +31,15 @@ async fn main() {
     });
     let _ = out_tx.send(ready.to_string());
 
+    // live ACP frames arrive on stdin and are forwarded into the scanner actor,
+    // which is the single owner of db state + live overlay merging
+    let (tap_tx, tap_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+
     // fs watcher + scanner: pushes subagents:update notifications
-    let scanner = tokio::spawn(watcher::run(out_tx.clone()));
+    let scanner = tokio::spawn(watcher::run(out_tx.clone(), tap_rx));
 
     // stdin request loop in the main task; when it ends (stdin closed) we exit promptly
-    rpc::stdin_loop(out_tx).await;
+    rpc::stdin_loop(out_tx, tap_tx).await;
 
     scanner.abort();
     writer.abort();

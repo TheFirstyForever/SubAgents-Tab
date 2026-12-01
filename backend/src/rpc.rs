@@ -86,7 +86,10 @@ fn dispatch(req: &Value) -> Option<String> {
 
 /// Stdin read loop: one JSON object per line, one response line per request id.
 /// Returns when stdin closes — the process should exit promptly after that.
-pub async fn stdin_loop(out: mpsc::UnboundedSender<String>) {
+pub async fn stdin_loop(
+    out: mpsc::UnboundedSender<String>,
+    tap_tx: mpsc::UnboundedSender<Value>,
+) {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     loop {
@@ -118,6 +121,18 @@ pub async fn stdin_loop(out: mpsc::UnboundedSender<String>) {
             eprintln!("[subagents-tab] ignoring non-object input line");
             continue;
         }
+
+        // daemon->backend push extension (acp-tap-spec.md): a plain control
+        // object, not a JSON-RPC request, so it never gets a response.
+        if req.get("type").and_then(Value::as_str) == Some("acp-tap") {
+            if let Some(frames) = req.get("frames") {
+                if tap_tx.send(frames.clone()).is_err() {
+                    eprintln!("[subagents-tab] live tap channel closed");
+                }
+            }
+            continue;
+        }
+
         let reply = tokio::task::spawn_blocking(move || dispatch(&req)).await;
         match reply {
             Ok(Some(line)) => {

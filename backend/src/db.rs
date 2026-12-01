@@ -305,6 +305,9 @@ pub fn fetch_heads(conn: &Connection) -> Result<Vec<HeadRow>> {
 }
 
 /// Full agent summary as cmd_list produces it (plus tail_is_final for caching).
+/// `last_message` is live-overlay-only: db-derived rows keep it None, so their
+/// JSON shape remains byte-for-byte the established one.
+#[derive(Clone)]
 pub struct AgentSummary {
     pub session_id: String,
     pub session_title: String,
@@ -314,6 +317,7 @@ pub struct AgentSummary {
     pub n_messages: usize,
     pub first_prompt: String,
     pub status: String,
+    pub last_message: Option<String>,
 }
 
 impl AgentSummary {
@@ -327,6 +331,11 @@ impl AgentSummary {
         o.insert("n_messages".into(), json!(self.n_messages));
         o.insert("first_prompt".into(), Value::String(self.first_prompt.clone()));
         o.insert("status".into(), Value::String(self.status.clone()));
+        if let Some(last) = &self.last_message {
+            if !last.is_empty() {
+                o.insert("lastMessage".into(), Value::String(last.clone()));
+            }
+        }
         Value::Object(o)
     }
 
@@ -363,6 +372,7 @@ pub fn summarize(
         n_messages: nodes.len(),
         first_prompt,
         status: status.to_string(),
+        last_message: None,
     };
     (summary, fin)
 }

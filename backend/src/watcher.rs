@@ -2,7 +2,7 @@
 // rescans subagent_heads with a per-agent walk cache, diffs snapshots and
 // produces push payloads for the `subagents:update` channel.
 
-use crate::db;
+use crate::{db, live};
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Map, Value};
@@ -12,6 +12,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const DEBOUNCE_QUIET_MS: u64 = 100;
+/// Live ACP pushes are coalesced on a much shorter window: the UI should feel
+/// immediate, but a chunk stream must not produce one websocket push per token.
+const LIVE_DEBOUNCE_QUIET_MS: u64 = 50;
+const LIVE_MAX_BATCH_MS: u64 = 250;
 /// Slow tick: re-evaluates time-dependent statuses (stalled transitions need no
 /// db writes) and re-establishes the fs watch if the directory appears late.
 const TICK_SEC: u64 = 60;
@@ -44,12 +48,19 @@ fn rebuild(sid: &str, aid: &str, c: &CacheEntry, now: f64) -> db::AgentSummary {
         n_messages: c.n_messages,
         first_prompt: c.first_prompt.clone(),
         status: db::status_from_json(c.tail_is_final, &c.updated_at, now).to_string(),
+        last_message: None,
     }
 }
 
 pub struct Scanner {
     cache: HashMap<(String, String), CacheEntry>,
+    /// Last pushed, live-merged rows.
     snapshot: HashMap<(String, String), db::AgentSummary>,
+    /// Last rows as sqlite described them, before applying the live overlay.
+    base_snapshot: HashMap<(String, String), db::AgentSummary>,
+    /// Fast-path state accumulated from acp-tap frames.
+    live: HashMap<(String, String), live::LiveEntry>,
+    live_dirty: bool,
     first_scan_done: bool,
 }
 
@@ -58,6 +69,9 @@ impl Scanner {
         Scanner {
             cache: HashMap::new(),
             snapshot: HashMap::new(),
+            base_snapshot: HashMap::new(),
+            live: HashMap::new(),
+            live_dirty: false,
             first_scan_done: false,
         }
     }
@@ -72,7 +86,8 @@ impl Scanner {
                 return None;
             }
         };
-        let diff = self.diff_and_swap(summaries);
+        self.set_base_rows(summaries);
+        let diff = self.diff_and_swap(self.merged_summaries());
         if self.first_scan_done {
             diff
         } else {
@@ -94,7 +109,131 @@ impl Scanner {
             .iter()
             .map(|((sid, aid), c)| rebuild(sid, aid, c, now))
             .collect();
-        self.diff_and_swap(summaries)
+        self.set_base_rows(summaries);
+        self.diff_and_swap(self.merged_summaries())
+    }
+
+    fn set_base_rows(&mut self, summaries: Vec<db::AgentSummary>) {
+        let mut base = HashMap::new();
+        for s in summaries {
+            let key = (s.session_id.clone(), s.agent_id.clone());
+            if let Some(entry) = self.live.get_mut(&key) {
+                entry.mark_seen_in_db();
+            }
+            base.insert(key, s);
+        }
+        self.base_snapshot = base;
+        self.prune_live();
+    }
+
+    /// Once sqlite proves a row finished, it is authoritative again. A live-only
+    /// row that never reached sqlite is kept; a row removed from sqlite after
+    /// being seen there is dropped so it cannot become a ghost.
+    fn prune_live(&mut self) {
+        let terminal: HashMap<(String, String), bool> = self
+            .base_snapshot
+            .iter()
+            .map(|(k, s)| (k.clone(), s.status == "done"))
+            .collect();
+        self.live.retain(|key, entry| match terminal.get(key) {
+            Some(true) => false,
+            Some(false) => true,
+            None => !entry.seen_in_db(),
+        });
+    }
+
+    fn timestamp_seconds(v: &Value) -> f64 {
+        let mut ts = v.as_f64().unwrap_or(0.0);
+        if ts > 1e12 {
+            ts /= 1000.0;
+        }
+        ts
+    }
+
+    fn merged_summaries(&self) -> Vec<db::AgentSummary> {
+        let now = db::now_unix();
+        let mut keys = std::collections::HashSet::new();
+        keys.extend(self.base_snapshot.keys().cloned());
+        keys.extend(self.live.keys().cloned());
+        let mut rows: Vec<db::AgentSummary> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let base = self.base_snapshot.get(&key);
+                let overlay = self.live.get(&key);
+                match (base, overlay) {
+                    (None, None) => None,
+                    (b, o) => Some(self.merged_row(&key, b, o, now)),
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            Self::timestamp_seconds(&b.updated_at)
+                .partial_cmp(&Self::timestamp_seconds(&a.updated_at))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        rows
+    }
+
+    fn merged_row(
+        &self,
+        key: &(String, String),
+        base: Option<&db::AgentSummary>,
+        overlay: Option<&live::LiveEntry>,
+        now: f64,
+    ) -> db::AgentSummary {
+        let mut row = base.cloned().unwrap_or_else(|| db::AgentSummary {
+            session_id: key.0.clone(),
+            session_title: key.0.clone(),
+            agent_id: key.1.clone(),
+            head: Value::Null,
+            updated_at: json!(0),
+            n_messages: 0,
+            first_prompt: String::new(),
+            status: "running".to_string(),
+            last_message: None,
+        });
+        if let Some(o) = overlay {
+            row.updated_at = json!(o.updated_at());
+            row.n_messages = row.n_messages.max(o.estimated_messages());
+            if row.first_prompt.is_empty() {
+                if let Some(prompt) = o.first_prompt() {
+                    row.first_prompt = prompt;
+                }
+            }
+            row.status = o.status(base.map(|b| b.status.as_str()), now);
+            row.last_message = o.last_message();
+        }
+        row
+    }
+
+    /// Merge one acp-tap `frames` payload into the live overlay. Parsing is
+    /// isolated in live.rs and is deliberately total: bad frames simply vanish.
+    pub fn ingest_live(&mut self, raw: &Value) {
+        let now = db::now_unix();
+        for frame in live::parse_frames(raw, now) {
+            let key = (frame.session_id.clone(), frame.agent_id.clone());
+            let base_n = self
+                .base_snapshot
+                .get(&key)
+                .map(|s| s.n_messages)
+                .unwrap_or(0);
+            self.live
+                .entry(key)
+                .or_insert_with(|| live::LiveEntry::new(base_n))
+                .apply(frame);
+            self.live_dirty = true;
+        }
+    }
+
+    /// Emit one merged snapshot diff after the live debounce window.
+    pub fn flush_live(&mut self) -> Option<Value> {
+        if !self.live_dirty {
+            return None;
+        }
+        self.live_dirty = false;
+        self.prune_live();
+        self.diff_and_swap(self.merged_summaries())
     }
 
     /// Query the db and build all summaries, walking only chains whose
@@ -244,9 +383,13 @@ fn establish_watch(events_tx: &mpsc::UnboundedSender<()>) -> Option<notify::Reco
     }
 }
 
-/// Run the scanner loop: notify-driven scans with debounce plus the slow tick.
+/// Run the scanner loop: notify-driven scans with debounce, live acp-tap
+/// overlays with a shorter debounce, plus the slow tick.
 /// Pushes are forwarded as JSON strings into `out`.
-pub async fn run(out: mpsc::UnboundedSender<String>) {
+pub async fn run(
+    out: mpsc::UnboundedSender<String>,
+    mut tap_rx: mpsc::UnboundedReceiver<Value>,
+) {
     // initial scan: builds the snapshot, never pushes
     let mut scanner = match tokio::task::spawn_blocking(move || {
         let mut sc = Scanner::new();
@@ -265,6 +408,7 @@ pub async fn run(out: mpsc::UnboundedSender<String>) {
 
     let mut tick = tokio::time::interval(Duration::from_secs(TICK_SEC));
     tick.tick().await; // consume the immediate first tick
+    let mut tap_open = true;
 
     loop {
         tokio::select! {
@@ -292,6 +436,41 @@ pub async fn run(out: mpsc::UnboundedSender<String>) {
                         // the sender side is rebuilt on tick if the watch is re-established
                         return;
                     }
+                }
+            }
+            tap = tap_rx.recv(), if tap_open => {
+                match tap {
+                    Some(frames) => {
+                        scanner.ingest_live(&frames);
+                        // Trailing debounce: keep absorbing live batches while they
+                        // arrive closer than 50ms, but never starve the scanner for
+                        // longer than a quarter second under a continuous stream.
+                        let started = tokio::time::Instant::now();
+                        loop {
+                            match tokio::time::timeout(
+                                Duration::from_millis(LIVE_DEBOUNCE_QUIET_MS),
+                                tap_rx.recv(),
+                            )
+                            .await
+                            {
+                                Ok(Some(next)) => {
+                                    scanner.ingest_live(&next);
+                                    if started.elapsed() >= Duration::from_millis(LIVE_MAX_BATCH_MS) {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    tap_open = false;
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(p) = scanner.flush_live() {
+                            push(&out, &p);
+                        }
+                    }
+                    None => tap_open = false,
                 }
             }
             _ = tick.tick() => {
@@ -325,6 +504,7 @@ mod tests {
             n_messages: n,
             first_prompt: "p".to_string(),
             status: status.to_string(),
+            last_message: None,
         }
     }
 
