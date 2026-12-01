@@ -1,7 +1,7 @@
 // NDJSON JSON-RPC over stdin/stdout, backend side of daemon-protocol.md.
 // stdout carries ONLY protocol lines; everything diagnostic goes to stderr.
 
-use crate::db;
+use crate::{db, watcher};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -18,9 +18,10 @@ fn error_line(id: &Value, code: i64, message: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "error": error_obj(code, message) }).to_string()
 }
 
-/// Dispatch one parsed request. Blocking sqlite work happens here — callers
+/// Dispatch one parsed request. `subagents.list` is served from the Scanner's
+/// merged read model; detail lookups still do blocking sqlite work, so callers
 /// run this in spawn_blocking. Returns None for notifications (no id).
-fn dispatch(req: &Value) -> Option<String> {
+fn dispatch(req: &Value, read_model: &watcher::SharedReadModel) -> Option<String> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -34,25 +35,20 @@ fn dispatch(req: &Value) -> Option<String> {
     };
 
     if method.is_empty() {
-        return respond(id, Err((-32600, "invalid request: missing method".to_string())));
+        return respond(
+            id,
+            Err((-32600, "invalid request: missing method".to_string())),
+        );
     }
 
     match method {
         "subagents.list" => {
-            let session_filter = params
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(|s| s.to_string());
-            let result = match db::list_agents(session_filter.as_deref()) {
-                Ok(agents) => Ok(json!({ "agents": agents })),
-                Err(e) => {
-                    // broken/missing db must not kill the request: serve empty,
-                    // mirroring the "fresh machine" requirement
-                    eprintln!("[subagents-tab] subagents.list db error: {:#}", e);
-                    Ok(json!({ "agents": [] }))
-                }
-            };
-            respond(id, result)
+            let session_filter = params.get("sessionId").and_then(Value::as_str);
+            // The Scanner is the single owner of sqlite+live merging. Serving
+            // the cached read model here keeps list responses consistent with
+            // pushes and avoids repeating per-agent sqlite chain walks.
+            let agents = read_model.list_json(session_filter);
+            respond(id, Ok(json!({ "agents": agents })))
         }
         "subagents.getDetails" => {
             let sid = params.get("sessionId").and_then(Value::as_str);
@@ -89,6 +85,7 @@ fn dispatch(req: &Value) -> Option<String> {
 pub async fn stdin_loop(
     out: mpsc::UnboundedSender<String>,
     tap_tx: mpsc::UnboundedSender<Value>,
+    read_model: watcher::SharedReadModel,
 ) {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
@@ -133,7 +130,8 @@ pub async fn stdin_loop(
             continue;
         }
 
-        let reply = tokio::task::spawn_blocking(move || dispatch(&req)).await;
+        let model = read_model.clone();
+        let reply = tokio::task::spawn_blocking(move || dispatch(&req, &model)).await;
         match reply {
             Ok(Some(line)) => {
                 if out.send(line).is_err() {
@@ -163,5 +161,47 @@ pub async fn stdout_loop(mut rx: mpsc::UnboundedReceiver<String>) {
             eprintln!("[subagents-tab] stdout flush error: {}", e);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_dispatch_serves_scanner_read_model() {
+        let model = watcher::SharedReadModel::new();
+        let mut scanner = watcher::Scanner::with_read_model(model.clone());
+        scanner.ingest_live(&json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-live",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "text": "live text" },
+                    "_meta": {
+                        "cognition.ai/subagent_context": { "runId": "a-live", "task": "live task" },
+                        "cognition.ai/streamingMessageId": "m1"
+                    }
+                }
+            }
+        }));
+        assert!(scanner.flush_live().is_some());
+
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "subagents.list"});
+        let line = dispatch(&req, &model).expect("list response");
+        let response: Value = serde_json::from_str(&line).unwrap();
+        let agents = response["result"]["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["agent_id"], json!("a-live"));
+        assert_eq!(agents[0]["lastMessage"], json!("live text"));
+
+        let filtered_req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "subagents.list",
+            "params": {"sessionId": "other"}
+        });
+        let line = dispatch(&filtered_req, &model).expect("filtered response");
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"]["agents"].as_array().unwrap().len(), 0);
     }
 }

@@ -377,26 +377,9 @@ pub fn summarize(
     (summary, fin)
 }
 
-/// extractor.py cmd_list as JSON-ready data. `session_filter` mirrors the
-/// optional subagents.list param {"sessionId": ...}.
-pub fn list_agents(session_filter: Option<&str>) -> Result<Vec<Value>> {
-    let conn = connect()?;
-    let rows = fetch_heads(&conn)?;
-    let now = now_unix();
-    let mut out = Vec::new();
-    for row in &rows {
-        if let Some(f) = session_filter {
-            if row.session_id != f {
-                continue;
-            }
-        }
-        let nodes = walk_chain(&conn, &row.session_id, &row.chain_node_id, 400)
-            .unwrap_or_default();
-        let (summary, _fin) = summarize(row, &nodes, now);
-        out.push(summary.to_json());
-    }
-    Ok(out)
-}
+// subagents.list intentionally has no direct sqlite implementation here: RPC
+// must serve the Scanner-published merged snapshot instead of bypassing the
+// live overlay with an independent chain walk.
 
 /// extractor.py cmd_chain: full node chain for one agent, or None if unknown.
 pub fn chain_detail(session_id: &str, agent_id: &str) -> Result<Option<Vec<Value>>> {
@@ -415,4 +398,3 @@ pub fn chain_detail(session_id: &str, agent_id: &str) -> Result<Option<Vec<Value
     let nodes = walk_chain(&conn, session_id, &head, 2000)?;
     Ok(Some(nodes.iter().map(|n| n.to_json()).collect()))
 }
-

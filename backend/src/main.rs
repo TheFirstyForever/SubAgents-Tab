@@ -19,6 +19,12 @@ async fn main() {
         db::db_path().exists()
     );
 
+    // The Scanner owns the sqlite+live merge. Build its initial snapshot before
+    // the ready handshake so the first subagents.list RPC cannot observe an
+    // empty read model while the suppressed initial diff is still being built.
+    let read_model = watcher::SharedReadModel::new();
+    let scanner_state = watcher::initial_scanner(read_model.clone()).await;
+
     // single writer for everything that goes to stdout
     let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(rpc::stdout_loop(out_rx));
@@ -36,10 +42,10 @@ async fn main() {
     let (tap_tx, tap_rx) = mpsc::unbounded_channel::<serde_json::Value>();
 
     // fs watcher + scanner: pushes subagents:update notifications
-    let scanner = tokio::spawn(watcher::run(out_tx.clone(), tap_rx));
+    let scanner = tokio::spawn(watcher::run(out_tx.clone(), tap_rx, scanner_state));
 
     // stdin request loop in the main task; when it ends (stdin closed) we exit promptly
-    rpc::stdin_loop(out_tx, tap_tx).await;
+    rpc::stdin_loop(out_tx, tap_tx, read_model).await;
 
     scanner.abort();
     writer.abort();

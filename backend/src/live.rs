@@ -12,6 +12,11 @@ const META_STREAMING_MESSAGE_ID: &str = "cognition.ai/streamingMessageId";
 const MAX_LIVE_MESSAGE_CHARS: usize = 1000;
 const MAX_PROMPT_CHARS: usize = 140;
 
+// Live buffers are rolling suffixes: for a streaming preview the newest tail is
+// the useful part, while an unbounded prefix would still grow memory without
+// bound. The first user prompt is captured separately from the stream head
+// before truncation, so prompt semantics keep their natural prefix behavior.
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextKind {
     Agent,
@@ -141,7 +146,15 @@ fn tool_label(update: &Value) -> Option<String> {
         return Some(s);
     }
     if let Some(raw) = update.get("rawInput").or_else(|| update.get("raw_input")) {
-        for key in ["command", "file_path", "pattern", "query", "url", "task", "path"] {
+        for key in [
+            "command",
+            "file_path",
+            "pattern",
+            "query",
+            "url",
+            "task",
+            "path",
+        ] {
             if let Some(s) = get_string(raw, key) {
                 return Some(s.to_string());
             }
@@ -156,12 +169,25 @@ fn tool_label(update: &Value) -> Option<String> {
 fn terminal_status(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
-        "done" | "complete" | "completed" | "finished" | "success" | "succeeded" | "failed" | "cancelled" | "canceled" | "error"
+        "done"
+            | "complete"
+            | "completed"
+            | "finished"
+            | "success"
+            | "succeeded"
+            | "failed"
+            | "cancelled"
+            | "canceled"
+            | "error"
     )
 }
 
 fn completion_hint(update: &Value, meta: &Value, ctx: &Value) -> bool {
-    if meta.get(META_SUBAGENT_COMPLETED).map(|v| !v.is_null()).unwrap_or(false) {
+    if meta
+        .get(META_SUBAGENT_COMPLETED)
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+    {
         return true;
     }
     let update_type = update
@@ -170,7 +196,9 @@ fn completion_hint(update: &Value, meta: &Value, ctx: &Value) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     if update_type.contains("subagent")
-        && (update_type.contains("completed") || update_type.contains("done") || update_type.contains("finished"))
+        && (update_type.contains("completed")
+            || update_type.contains("done")
+            || update_type.contains("finished"))
     {
         return true;
     }
@@ -209,15 +237,34 @@ fn parse_frame(frame: &Value, now: f64) -> Option<ParsedFrame> {
     let ctx = meta.get(META_SUBAGENT_CONTEXT)?;
 
     let agent_id = if ctx.is_object() {
-        first_present_string(ctx, &["runId", "parentAgentId", "agentId", "agent_id", "subagentId", "subagent_id", "id"])
-            .or_else(|| {
-                for key in ["runId", "parentAgentId", "agentId", "agent_id", "subagentId", "subagent_id", "id"] {
-                    if let Some(id) = ctx.get(key).and_then(id_string) {
-                        return Some(id);
-                    }
+        first_present_string(
+            ctx,
+            &[
+                "runId",
+                "parentAgentId",
+                "agentId",
+                "agent_id",
+                "subagentId",
+                "subagent_id",
+                "id",
+            ],
+        )
+        .or_else(|| {
+            for key in [
+                "runId",
+                "parentAgentId",
+                "agentId",
+                "agent_id",
+                "subagentId",
+                "subagent_id",
+                "id",
+            ] {
+                if let Some(id) = ctx.get(key).and_then(id_string) {
+                    return Some(id);
                 }
-                None
-            })?
+            }
+            None
+        })?
     } else {
         id_string(ctx)?
     };
@@ -275,6 +322,21 @@ pub fn parse_frames(raw: &Value, now: f64) -> Vec<ParsedFrame> {
 
 fn clip_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+/// Keep only the last `max` Unicode scalar values in-place. Operating on char
+/// indices is required here: byte slicing could split a multibyte character.
+fn keep_last_chars_in_place(s: &mut String, max: usize) {
+    let len = s.chars().count();
+    if len <= max {
+        return;
+    }
+    let byte_start = s
+        .char_indices()
+        .nth(len - max)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len());
+    s.replace_range(..byte_start, "");
 }
 
 /// Per-agent live overlay. It stores only deltas observed after backend startup;
@@ -352,11 +414,13 @@ impl LiveEntry {
         } else {
             buf.push_str(&delta.text);
         }
-        let text_now = clip_chars(buf, MAX_LIVE_MESSAGE_CHARS);
+        // The prompt is a heading/summary, so capture its natural prefix before
+        // the live preview buffer is truncated to its rolling suffix below.
         if delta.kind == TextKind::User && self.first_prompt.is_none() {
-            self.first_prompt = Some(clip_chars(&text_now, MAX_PROMPT_CHARS));
+            self.first_prompt = Some(clip_chars(buf, MAX_PROMPT_CHARS));
         }
-        self.last_message = Some(text_now);
+        keep_last_chars_in_place(buf, MAX_LIVE_MESSAGE_CHARS);
+        self.last_message = Some(buf.clone());
     }
 
     fn apply_tool(&mut self, tool_id: Option<String>, label: Option<String>) {
@@ -404,5 +468,130 @@ impl LiveEntry {
             return "done".to_string();
         }
         db::status_from_json(false, &serde_json::json!(self.updated_at), now).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chunk_frame(text: &str, stream_id: &str) -> Value {
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "text": text },
+                    "_meta": {
+                        META_SUBAGENT_CONTEXT: { "runId": "a1", "task": "task" },
+                        META_STREAMING_MESSAGE_ID: stream_id
+                    }
+                }
+            }
+        })
+    }
+
+    fn apply_frame(entry: &mut LiveEntry, raw: Value) {
+        let frame = parse_frames(&raw, 100.0)
+            .into_iter()
+            .next()
+            .expect("valid frame");
+        entry.apply(frame);
+    }
+
+    #[test]
+    fn parses_object_shaped_subagent_context() {
+        let frames = parse_frames(&chunk_frame("hello", "m1"), 123.0);
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.session_id, "s1");
+        assert_eq!(frame.agent_id, "a1");
+        assert_eq!(frame.updated_at, 123.0);
+        assert_eq!(frame.prompt_hint.as_deref(), Some("task"));
+    }
+
+    #[test]
+    fn continuation_chunks_with_same_stream_id_concatenate() {
+        let mut entry = LiveEntry::new(0);
+        apply_frame(&mut entry, chunk_frame("hello", "m1"));
+        apply_frame(&mut entry, chunk_frame(" world", "m1"));
+        assert_eq!(entry.logical_events, 1);
+        assert_eq!(entry.last_message().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn stream_id_change_starts_new_logical_message() {
+        let mut entry = LiveEntry::new(0);
+        apply_frame(&mut entry, chunk_frame("first", "m1"));
+        apply_frame(&mut entry, chunk_frame("second", "m2"));
+        assert_eq!(entry.logical_events, 2);
+        assert_eq!(entry.last_message().as_deref(), Some("second"));
+        apply_frame(&mut entry, chunk_frame("+tail", "m2"));
+        assert_eq!(entry.logical_events, 2);
+        assert_eq!(entry.last_message().as_deref(), Some("second+tail"));
+    }
+
+    #[test]
+    fn malformed_frames_are_silently_skipped() {
+        let valid = chunk_frame("ok", "m1");
+        let malformed = json!([
+            { "method": "not-session/update" },
+            { "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk", "content": "x" } } },
+            { "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": "x", "_meta": { META_SUBAGENT_CONTEXT: "a1" } } } },
+            { "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk", "content": "x", "_meta": { META_SUBAGENT_CONTEXT: {} } } } },
+            valid
+        ]);
+        let frames = parse_frames(&malformed, 1.0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].agent_id, "a1");
+        assert!(parse_frames(&json!(null), 1.0).is_empty());
+        assert!(parse_frames(&json!(42), 1.0).is_empty());
+    }
+
+    #[test]
+    fn live_message_buffer_is_bounded_to_rolling_suffix() {
+        let text = format!("HEAD-{}-TAIL", "x".repeat(1200));
+        let mut entry = LiveEntry::new(0);
+        entry.apply_text(TextDelta {
+            kind: TextKind::Agent,
+            text,
+            full: false,
+            stream_id: Some("m1".to_string()),
+        });
+        assert_eq!(entry.agent_text.chars().count(), MAX_LIVE_MESSAGE_CHARS);
+        assert!(!entry.agent_text.contains("HEAD-"));
+        assert!(entry.agent_text.ends_with("-TAIL"));
+        assert_eq!(
+            entry.last_message().as_deref(),
+            Some(entry.agent_text.as_str())
+        );
+
+        entry.apply_text(TextDelta {
+            kind: TextKind::Agent,
+            text: "more".to_string(),
+            full: false,
+            stream_id: Some("m1".to_string()),
+        });
+        assert_eq!(entry.agent_text.chars().count(), MAX_LIVE_MESSAGE_CHARS);
+        assert!(entry.agent_text.ends_with("more"));
+    }
+
+    #[test]
+    fn user_prompt_keeps_prefix_even_when_live_preview_rolls() {
+        let mut entry = LiveEntry::new(0);
+        entry.apply_text(TextDelta {
+            kind: TextKind::User,
+            text: format!("PROMPT-START{}", "u".repeat(1200)),
+            full: false,
+            stream_id: Some("u1".to_string()),
+        });
+        assert!(entry.first_prompt().unwrap().starts_with("PROMPT-START"));
+        assert_eq!(
+            entry.first_prompt().unwrap().chars().count(),
+            MAX_PROMPT_CHARS
+        );
+        assert!(!entry.user_text.contains("PROMPT-START"));
     }
 }

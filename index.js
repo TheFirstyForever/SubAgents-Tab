@@ -41,6 +41,10 @@
       hide: 'hide',
       showFull: 'show full',
       insertIntoChat: 'Insert into chat',
+      noFinalAnswer: 'The subagent has no final answer to insert',
+      noDaemonData: 'No connection to the daemon — subagent data unavailable',
+      detailsLoadFailed: 'Failed to load subagent data',
+      completedToast: 'Subagent completed: {x}',
     },
     ru: {
       flag: '🇷🇺',
@@ -69,6 +73,10 @@
       hide: 'скрыть',
       showFull: 'показать полностью',
       insertIntoChat: 'Вставить в чат',
+      noFinalAnswer: 'У субагента нет финального ответа для вставки',
+      noDaemonData: 'Нет связи с демоном — данные субагента недоступны',
+      detailsLoadFailed: 'Не удалось загрузить данные субагента',
+      completedToast: 'Субагент завершён: {x}',
     },
   };
 
@@ -314,6 +322,7 @@
     var sdkSession = context.session || null;
     var sdkUi = context.ui || null;
     var sdkCommands = context.commands || null;
+    var tabVisible = true; // assume visible until the host tells us otherwise
     // NOTE: context.rpc is intentionally NOT captured — it is re-read at every use,
     // so a host that injects it lazily still becomes usable after a retry click.
 
@@ -546,6 +555,7 @@
       var changed = payload.changed || [];
       var removed = payload.removed || [];
       var sid = getSessionId();
+      var completed = [];
       var i, j, a, ex;
       for (i = 0; i < changed.length; i++) {
         a = changed[i];
@@ -555,12 +565,16 @@
         for (j = 0; j < state.agents.length; j++) {
           ex = state.agents[j];
           if (ex && ex.agent_id === a.agent_id && ex.session_id === a.session_id) {
+            if (statusInfo(a).key === 'done' && statusInfo(ex).key !== 'done') {
+              completed.push(a);
+            }
             state.agents[j] = a;
             found = true;
             break;
           }
         }
         if (!found) {
+          // a brand-new agent already done is a discovery, not a transition — no toast
           state.agents.push(a);
         }
       }
@@ -577,20 +591,32 @@
         }
       }
       sortInPlace();
+      return completed;
     }
 
     // ---------- sdk side effects ----------
 
-    // badge = number of running agents (null when 0), tab status running/idle
+    function toast(message, type) {
+      if (sdkUi && typeof sdkUi.showToast === 'function') {
+        try { sdkUi.showToast(message, type); } catch (_) {}
+      }
+    }
+
+    function fireCompletionToasts(completed) {
+      if (tabVisible) return; // the user is looking right at the tab — no noise
+      for (var i = 0; i < completed.length; i++) {
+        var a = completed[i];
+        toast(t('completedToast', { x: oneLine(a.first_prompt || a.agent_id, 60) }), 'success');
+      }
+    }
+
+    // tab status pill: running while any agent runs, idle otherwise
     function updateBadgeAndStatus() {
       if (!sdkTab) return;
       var n = 0;
       for (var i = 0; i < state.agents.length; i++) {
         if (state.agents[i] && state.agents[i].status === 'running') n++;
       }
-      try {
-        if (typeof sdkTab.setBadge === 'function') sdkTab.setBadge(n > 0 ? n : null);
-      } catch (_) {}
       try {
         if (typeof sdkTab.setStatus === 'function') sdkTab.setStatus(n > 0 ? 'running' : 'idle');
       } catch (_) {}
@@ -602,7 +628,8 @@
       // a push is proof of life — clear the degradation flag if it was set
       state.daemonDead = false;
 
-      mergePush(payload);
+      var completed = mergePush(payload);
+      fireCompletionToasts(completed);
       updateBadgeAndStatus();
 
       // live-update of the open detail view: if the expanded agent is among
@@ -751,7 +778,10 @@
       if (!sdkChat || typeof sdkChat.insertPrompt !== 'function') return;
       var useMessages = function (msgs) {
         var text = truncSummary(lastAssistantText(msgs));
-        if (!text) return;
+        if (!text) {
+          toast(t('noFinalAnswer'), 'warning');
+          return;
+        }
         try { sdkChat.insertPrompt(text); } catch (_) {}
       };
       // reuse the already-fetched detail data when this agent's chain was
@@ -763,7 +793,10 @@
         useMessages(detailsCache.messages);
         return;
       }
-      if (!hasRpc()) return;
+      if (!hasRpc()) {
+        toast(t('noDaemonData'), 'error');
+        return;
+      }
       rpcInvoke('subagents.getDetails', {
         sessionId: a.session_id,
         subagentId: a.agent_id,
@@ -773,7 +806,9 @@
         detailsCache.agent_id = a.agent_id;
         detailsCache.messages = msgs;
         useMessages(msgs);
-      }).catch(function () {});
+      }).catch(function () {
+        toast(t('detailsLoadFailed'), 'error');
+      });
     }
 
     // ---------- list view ----------
@@ -1150,6 +1185,13 @@
       } catch (_) {}
     }
 
+    if (sdkSession && typeof sdkSession.onVisibilityChange === 'function') {
+      try {
+        var unVis = sdkSession.onVisibilityChange(function (v) { tabVisible = !!v; });
+        if (typeof unVis === 'function') unsubs.push(unVis);
+      } catch (_) {}
+    }
+
     if (sdkCommands && typeof sdkCommands.register === 'function') {
       try {
         var unCmd = sdkCommands.register('Alt+S', 'Focus Subagents tab', function () {
@@ -1183,6 +1225,86 @@
       if (!dead) render();
     }, 30000));
 
+    // ---------- 500ms data heartbeat ----------
+    // pushes alone proved unreliable in practice, so the tab re-polls the
+    // daemon twice a second — but re-renders ONLY when the fingerprint of the
+    // visible data actually changed, so scroll position and selection survive
+
+    function agentsFingerprint() {
+      var parts = [];
+      for (var i = 0; i < state.agents.length; i++) {
+        var a = state.agents[i] || {};
+        parts.push([a.agent_id, a.session_id, statusInfo(a).key, a.updated_at, a.n_messages].join(':'));
+      }
+      return parts.join('|');
+    }
+
+    // cheap non-cryptographic fold over a string — enough to detect content
+    // changes, not a security boundary
+    function foldString(hash, s) {
+      for (var k = 0; k < s.length; k++) {
+        hash = ((hash << 5) - hash + s.charCodeAt(k)) | 0;
+      }
+      return hash;
+    }
+
+    function messagesFingerprint() {
+      var m = state.messages || [];
+      // honest content hash over EVERY message: catches streaming appends,
+      // intermediate edits and same-length replacements alike. Cost is a few
+      // ms even for large chains — negligible at 2 polls/sec
+      var h = m.length;
+      for (var i = 0; i < m.length; i++) {
+        var msg = m[i] || {};
+        h = foldString(h, '\x01' + (msg.node || '') + '\x02' + (msg.role || '') +
+          '\x03' + (msg.ts || '') + '\x04' + (msg.content || '') + '\x05' + (msg.thinking || ''));
+        if (msg.tool_calls) {
+          for (var j = 0; j < msg.tool_calls.length; j++) {
+            var tc = msg.tool_calls[j] || {};
+            // same accessors the renderer uses — the fingerprint covers exactly
+            // what is visible on screen
+            var argsJson = '';
+            try { argsJson = JSON.stringify(tcArgs(tc)); } catch (_) {}
+            h = foldString(h, '\x06' + tcName(tc) + '\x07' + argsJson);
+          }
+        }
+      }
+      return h;
+    }
+
+    var pollInFlight = false;
+    timers.push(setInterval(function () {
+      if (dead || pollInFlight) return;
+      if (state.daemonDead) return; // auto-retry owns the recovery path
+      if (tabVisible === false) return; // hidden tab — no traffic, pushes cover the badge
+      if (!hasRpc()) return;
+      pollInFlight = true;
+      var finish = function () { pollInFlight = false; };
+      if (state.view === 'chat' && state.agent) {
+        var beforeChat = messagesFingerprint() + '#' + agentsFingerprint();
+        loadChain(state.agent, function () {
+          loadList(function () {
+            finish();
+            if (dead) return;
+            if (messagesFingerprint() + '#' + agentsFingerprint() !== beforeChat) {
+              updateBadgeAndStatus();
+              if (state.view === 'chat') render();
+            }
+          });
+        });
+      } else {
+        var beforeList = agentsFingerprint();
+        loadList(function () {
+          finish();
+          if (dead) return;
+          if (agentsFingerprint() !== beforeList) {
+            updateBadgeAndStatus();
+            if (state.view === 'list') render();
+          }
+        });
+      }
+    }, 500));
+
     // cleanup contract: returned function runs on unmount
     return function () {
       dead = true;
@@ -1199,7 +1321,7 @@
       }
       // leave no badge/status residue behind
       if (sdkTab) {
-        try { if (typeof sdkTab.setBadge === 'function') sdkTab.setBadge(null); } catch (_) {}
+        try { if (typeof sdkTab.setStatus === 'function') sdkTab.setStatus('idle'); } catch (_) {}
         try { if (typeof sdkTab.setStatus === 'function') sdkTab.setStatus('idle'); } catch (_) {}
       }
     };

@@ -8,6 +8,7 @@ use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -19,6 +20,13 @@ const LIVE_MAX_BATCH_MS: u64 = 250;
 /// Slow tick: re-evaluates time-dependent statuses (stalled transitions need no
 /// db writes) and re-establishes the fs watch if the directory appears late.
 const TICK_SEC: u64 = 60;
+/// Live-only rows are a speculative fast path: if sqlite never confirms them,
+/// they must not become permanent ghosts. Ten minutes without a fresh frame is
+/// far beyond the live debounce window, yet short enough to bound UI clutter.
+const LIVE_ONLY_MAX_AGE_SEC: f64 = 10.0 * 60.0;
+/// Hard memory bound for the fast-path overlay. The oldest entries are evicted
+/// first; sqlite-backed rows still remain available through the base snapshot.
+const MAX_LIVE_ENTRIES: usize = 256;
 
 fn is_db_file(p: &Path) -> bool {
     match p.file_name().and_then(|n| n.to_str()) {
@@ -52,6 +60,53 @@ fn rebuild(sid: &str, aid: &str, c: &CacheEntry, now: f64) -> db::AgentSummary {
     }
 }
 
+/// Shared read model published by the Scanner actor. RPC reads this already
+/// merged sqlite+live snapshot instead of walking sqlite chains itself.
+///
+/// The lock is held only long enough to clone or replace one Arc; it is never
+/// held across an await or while serializing rows, so RPC readers cannot stall
+/// the scanner loop behind user-facing JSON work.
+#[derive(Clone)]
+pub struct SharedReadModel {
+    rows: Arc<RwLock<Arc<Vec<db::AgentSummary>>>>,
+}
+
+impl SharedReadModel {
+    pub fn new() -> Self {
+        SharedReadModel {
+            rows: Arc::new(RwLock::new(Arc::new(Vec::new()))),
+        }
+    }
+
+    fn publish(&self, rows: Vec<db::AgentSummary>) {
+        let rows = Arc::new(rows);
+        match self.rows.write() {
+            Ok(mut slot) => *slot = rows,
+            Err(poisoned) => {
+                let mut slot = poisoned.into_inner();
+                *slot = rows;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Arc<Vec<db::AgentSummary>> {
+        match self.rows.read() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Serve `subagents.list` from the cached merged rows. Filtering happens
+    /// after cloning the Arc, outside the lock, and never touches sqlite.
+    pub fn list_json(&self, session_filter: Option<&str>) -> Vec<Value> {
+        let rows = self.snapshot();
+        rows.iter()
+            .filter(|row| session_filter.map(|f| row.session_id == f).unwrap_or(true))
+            .map(db::AgentSummary::to_json)
+            .collect()
+    }
+}
+
 pub struct Scanner {
     cache: HashMap<(String, String), CacheEntry>,
     /// Last pushed, live-merged rows.
@@ -60,17 +115,25 @@ pub struct Scanner {
     base_snapshot: HashMap<(String, String), db::AgentSummary>,
     /// Fast-path state accumulated from acp-tap frames.
     live: HashMap<(String, String), live::LiveEntry>,
+    /// Publication point for the exact merged rows represented by `snapshot`.
+    read_model: SharedReadModel,
     live_dirty: bool,
     first_scan_done: bool,
 }
 
 impl Scanner {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_read_model(SharedReadModel::new())
+    }
+
+    pub fn with_read_model(read_model: SharedReadModel) -> Self {
         Scanner {
             cache: HashMap::new(),
             snapshot: HashMap::new(),
             base_snapshot: HashMap::new(),
             live: HashMap::new(),
+            read_model,
             live_dirty: false,
             first_scan_done: false,
         }
@@ -100,7 +163,10 @@ impl Scanner {
     /// running-but-silent agent flips to "stalled" even when nothing writes to
     /// the db. Cheap: no db access at all.
     pub fn retick(&mut self) -> Option<Value> {
-        if !self.first_scan_done || self.cache.is_empty() {
+        // Even when the initial sqlite scan failed (or the db has no rows yet),
+        // live-only entries still need the periodic TTL pass. With neither a
+        // completed scan nor live state there is simply nothing to re-evaluate.
+        if !self.first_scan_done && self.live.is_empty() {
             return None;
         }
         let now = db::now_unix();
@@ -127,9 +193,12 @@ impl Scanner {
     }
 
     /// Once sqlite proves a row finished, it is authoritative again. A live-only
-    /// row that never reached sqlite is kept; a row removed from sqlite after
-    /// being seen there is dropped so it cannot become a ghost.
+    /// row that never reached sqlite is kept only for a bounded time; a row
+    /// removed from sqlite after being seen there is dropped immediately so it
+    /// cannot become a ghost. The overlay as a whole is capped, evicting the
+    /// stalest entries by their last frame timestamp first.
     fn prune_live(&mut self) {
+        let now = db::now_unix();
         let terminal: HashMap<(String, String), bool> = self
             .base_snapshot
             .iter()
@@ -138,8 +207,31 @@ impl Scanner {
         self.live.retain(|key, entry| match terminal.get(key) {
             Some(true) => false,
             Some(false) => true,
-            None => !entry.seen_in_db(),
+            None => {
+                if entry.seen_in_db() {
+                    false
+                } else {
+                    now - entry.updated_at() < LIVE_ONLY_MAX_AGE_SEC
+                }
+            }
         });
+
+        if self.live.len() > MAX_LIVE_ENTRIES {
+            let mut by_age: Vec<((String, String), f64)> = self
+                .live
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.updated_at()))
+                .collect();
+            by_age.sort_by(|(key_a, ts_a), (key_b, ts_b)| {
+                ts_a.partial_cmp(ts_b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| key_a.cmp(key_b))
+            });
+            let excess = self.live.len() - MAX_LIVE_ENTRIES;
+            for (key, _) in by_age.into_iter().take(excess) {
+                self.live.remove(&key);
+            }
+        }
     }
 
     fn timestamp_seconds(v: &Value) -> f64 {
@@ -255,7 +347,12 @@ impl Scanner {
                 .map(|c| c.head == head_json && c.updated_at == updated_json)
                 .unwrap_or(false);
             if cache_hit {
-                out.push(rebuild(&row.session_id, &row.agent_id, &self.cache[&key], now));
+                out.push(rebuild(
+                    &row.session_id,
+                    &row.agent_id,
+                    &self.cache[&key],
+                    now,
+                ));
                 continue;
             }
             // cache miss: full chain walk, bounded at 400 hops like cmd_list
@@ -289,11 +386,14 @@ impl Scanner {
     }
 
     /// Diff a fresh set of summaries against the stored snapshot, then replace it.
-    /// Returns the push payload if anything changed.
+    /// Publishes the complete merged rows to the read model even when the diff
+    /// itself is empty, so RPC `subagents.list` observes exactly the same state
+    /// that push notifications are derived from. Returns the push payload if
+    /// anything changed.
     fn diff_and_swap(&mut self, summaries: Vec<db::AgentSummary>) -> Option<Value> {
         let mut changed: Vec<Value> = Vec::new();
         let mut new_snapshot: HashMap<(String, String), db::AgentSummary> = HashMap::new();
-        for s in summaries {
+        for s in &summaries {
             let key = (s.session_id.clone(), s.agent_id.clone());
             let is_new_or_diff = match self.snapshot.get(&key) {
                 None => true,
@@ -302,7 +402,7 @@ impl Scanner {
             if is_new_or_diff {
                 changed.push(s.to_json());
             }
-            new_snapshot.insert(key, s);
+            new_snapshot.insert(key, s.clone());
         }
         let mut removed: Vec<Value> = Vec::new();
         for key in self.snapshot.keys() {
@@ -314,6 +414,7 @@ impl Scanner {
             }
         }
         self.snapshot = new_snapshot;
+        self.read_model.publish(summaries);
         if changed.is_empty() && removed.is_empty() {
             return None;
         }
@@ -323,8 +424,11 @@ impl Scanner {
 
 async fn do_scan(scanner: &mut Scanner) -> Option<Value> {
     // scanning does blocking sqlite IO; run it off the async executor.
-    // Scanner is small state — move it in and out of the blocking task.
-    let mut sc = std::mem::replace(scanner, Scanner::new());
+    // Scanner is small state — move it in and out of the blocking task. The
+    // placeholder keeps the same read-model handle so even a join failure cannot
+    // silently disconnect later scans from RPC readers.
+    let replacement = Scanner::with_read_model(scanner.read_model.clone());
+    let mut sc = std::mem::replace(scanner, replacement);
     let res = tokio::task::spawn_blocking(move || {
         let payload = sc.scan();
         (sc, payload)
@@ -354,22 +458,21 @@ fn push(out: &mpsc::UnboundedSender<String>, params: &Value) {
 fn establish_watch(events_tx: &mpsc::UnboundedSender<()>) -> Option<notify::RecommendedWatcher> {
     let dir = db::db_dir();
     let tx = events_tx.clone();
-    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        match res {
+    let mut watcher =
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
             Ok(event) => {
                 if event.paths.iter().any(|p| is_db_file(p)) {
                     let _ = tx.send(());
                 }
             }
             Err(e) => eprintln!("[subagents-tab] fs watch error: {:?}", e),
-        }
-    }) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("[subagents-tab] cannot create fs watcher: {:?}", e);
-            return None;
-        }
-    };
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("[subagents-tab] cannot create fs watcher: {:?}", e);
+                return None;
+            }
+        };
     match watcher.watch(&dir, RecursiveMode::NonRecursive) {
         Ok(()) => Some(watcher),
         Err(e) => {
@@ -383,24 +486,35 @@ fn establish_watch(events_tx: &mpsc::UnboundedSender<()>) -> Option<notify::Reco
     }
 }
 
-/// Run the scanner loop: notify-driven scans with debounce, live acp-tap
-/// overlays with a shorter debounce, plus the slow tick.
-/// Pushes are forwarded as JSON strings into `out`.
-pub async fn run(
-    out: mpsc::UnboundedSender<String>,
-    mut tap_rx: mpsc::UnboundedReceiver<Value>,
-) {
-    // initial scan: builds the snapshot, never pushes
-    let mut scanner = match tokio::task::spawn_blocking(move || {
-        let mut sc = Scanner::new();
+/// Build the initial scanner state off the async executor. Awaiting this before
+/// the ready handshake closes the startup race in which `subagents.list` could
+/// otherwise serve an empty cache and never receive the suppressed initial diff.
+pub async fn initial_scanner(read_model: SharedReadModel) -> Scanner {
+    let task_model = read_model.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut sc = Scanner::with_read_model(task_model);
         let _ = sc.scan();
         sc
     })
     .await
     {
         Ok(sc) => sc,
-        Err(_) => Scanner::new(),
-    };
+        Err(e) => {
+            eprintln!("[subagents-tab] initial scan task join error: {}", e);
+            Scanner::with_read_model(read_model)
+        }
+    }
+}
+
+/// Run the scanner loop: notify-driven scans with debounce, live acp-tap
+/// overlays with a shorter debounce, plus the slow tick.
+/// Pushes are forwarded as JSON strings into `out`.
+pub async fn run(
+    out: mpsc::UnboundedSender<String>,
+    mut tap_rx: mpsc::UnboundedReceiver<Value>,
+    scanner: Scanner,
+) {
+    let mut scanner = scanner;
 
     // fs event bridge: notify callback (sync thread) -> tokio channel
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<()>();
@@ -508,6 +622,31 @@ mod tests {
         }
     }
 
+    fn tap_frame(sid: &str, aid: &str, stream: &str, text: &str, task: &str) -> Value {
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "text": text },
+                    "_meta": {
+                        "cognition.ai/subagent_context": { "runId": aid, "task": task },
+                        "cognition.ai/streamingMessageId": stream
+                    }
+                }
+            }
+        })
+    }
+
+    fn entry_at(ts: f64) -> live::LiveEntry {
+        let raw = tap_frame("s", "a", "m", "x", "task");
+        let frame = live::parse_frames(&raw, ts).into_iter().next().unwrap();
+        let mut entry = live::LiveEntry::new(0);
+        entry.apply(frame);
+        entry
+    }
+
     #[test]
     fn diff_detects_new_changed_removed() {
         let mut sc = Scanner::new();
@@ -538,7 +677,10 @@ mod tests {
         // agent disappears -> removed with key shape
         let p = sc.diff_and_swap(vec![]).expect("removal must diff");
         assert_eq!(p["changed"].as_array().unwrap().len(), 0);
-        assert_eq!(p["removed"][0], json!({"session_id": "s1", "agent_id": "a1"}));
+        assert_eq!(
+            p["removed"][0],
+            json!({"session_id": "s1", "agent_id": "a1"})
+        );
 
         // empty vs empty -> no diff
         assert!(sc.diff_and_swap(vec![]).is_none());
@@ -548,9 +690,15 @@ mod tests {
     fn status_transitions() {
         let now = db::now_unix();
         // tail final -> done regardless of age
-        assert_eq!(db::status_from_json(true, &json!(now - 99999.0), now), "done");
+        assert_eq!(
+            db::status_from_json(true, &json!(now - 99999.0), now),
+            "done"
+        );
         // fresh non-final -> running
-        assert_eq!(db::status_from_json(false, &json!(now - 60.0), now), "running");
+        assert_eq!(
+            db::status_from_json(false, &json!(now - 60.0), now),
+            "running"
+        );
         // silent > 20min -> stalled
         assert_eq!(
             db::status_from_json(false, &json!(now - (db::STALL_AFTER_SEC + 1.0)), now),
@@ -563,6 +711,133 @@ mod tests {
         );
         // missing ts -> running (python: ts=0 -> running)
         assert_eq!(db::status_from_json(false, &Value::Null, now), "running");
+    }
+
+    #[test]
+    fn live_only_row_merges_into_snapshot() {
+        let mut sc = Scanner::new();
+        sc.ingest_live(&json!([tap_frame(
+            "s-live",
+            "a-live",
+            "m1",
+            "live text",
+            "live task"
+        )]));
+        assert!(sc.flush_live().is_some());
+        let rows = sc.merged_summaries();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.session_id, "s-live");
+        assert_eq!(row.agent_id, "a-live");
+        assert_eq!(row.status, "running");
+        assert_eq!(row.n_messages, 1);
+        assert_eq!(row.first_prompt, "live task");
+        assert_eq!(row.last_message.as_deref(), Some("live text"));
+    }
+
+    #[test]
+    fn sqlite_terminal_done_removes_overlay() {
+        let mut sc = Scanner::new();
+        sc.ingest_live(&json!([tap_frame("s1", "a1", "m1", "live", "task")]));
+        assert!(sc.flush_live().is_some());
+        assert_eq!(sc.live.len(), 1);
+
+        sc.set_base_rows(vec![summary("s1", "a1", 200, 5, "done")]);
+        assert!(sc.live.is_empty());
+        let rows = sc.merged_summaries();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "done");
+        assert_eq!(rows[0].last_message, None);
+    }
+
+    #[test]
+    fn live_only_entries_expire_after_ttl() {
+        let now = db::now_unix();
+        let mut sc = Scanner::new();
+        sc.live.insert(
+            ("s".into(), "old".into()),
+            entry_at(now - LIVE_ONLY_MAX_AGE_SEC - 1.0),
+        );
+        sc.live.insert(("s".into(), "fresh".into()), entry_at(now));
+        sc.prune_live();
+        assert!(!sc.live.contains_key(&("s".into(), "old".into())));
+        assert!(sc.live.contains_key(&("s".into(), "fresh".into())));
+    }
+
+    #[test]
+    fn live_entries_are_cap_evicted_oldest_first() {
+        let now = db::now_unix();
+        let mut sc = Scanner::new();
+        for i in 0..(MAX_LIVE_ENTRIES + 4) {
+            sc.live
+                .insert(("s".into(), format!("a{:03}", i)), entry_at(now - i as f64));
+        }
+        sc.prune_live();
+        assert_eq!(sc.live.len(), MAX_LIVE_ENTRIES);
+        assert!(sc.live.contains_key(&("s".into(), "a000".into())));
+        assert!(sc.live.contains_key(&("s".into(), "a255".into())));
+        for i in MAX_LIVE_ENTRIES..(MAX_LIVE_ENTRIES + 4) {
+            assert!(!sc.live.contains_key(&("s".into(), format!("a{:03}", i))));
+        }
+    }
+
+    #[test]
+    fn retick_expires_live_only_rows_and_emits_removal() {
+        let now = db::now_unix();
+        let key = ("s".to_string(), "ghost".to_string());
+        let mut sc = Scanner::new();
+        sc.snapshot
+            .insert(key.clone(), summary("s", "ghost", 100, 1, "running"));
+        sc.live
+            .insert(key.clone(), entry_at(now - LIVE_ONLY_MAX_AGE_SEC - 1.0));
+        let payload = sc.retick().expect("expiry must produce a removal diff");
+        assert_eq!(
+            payload["removed"][0],
+            json!({"session_id": "s", "agent_id": "ghost"})
+        );
+        assert!(sc.live.is_empty());
+    }
+
+    #[test]
+    fn merged_read_model_includes_live_only_and_live_overlay_rows() {
+        let model = SharedReadModel::new();
+        let mut sc = Scanner::with_read_model(model.clone());
+        sc.set_base_rows(vec![summary("s1", "a1", 100, 3, "running")]);
+        let initial = sc.merged_summaries();
+        sc.diff_and_swap(initial);
+
+        sc.ingest_live(&json!([
+            tap_frame("s1", "a1", "m1", "sqlite plus live", "ignored"),
+            tap_frame("s2", "a2", "m2", "live only text", "live only task")
+        ]));
+        let push = sc.flush_live().expect("live rows must diff");
+        let rows = model.list_json(None);
+        assert_eq!(rows.len(), 2);
+
+        let a1 = rows.iter().find(|r| r["agent_id"] == json!("a1")).unwrap();
+        assert_eq!(a1["session_id"], json!("s1"));
+        assert_eq!(a1["n_messages"], json!(4));
+        assert_eq!(a1["first_prompt"], json!("p"));
+        assert_eq!(a1["lastMessage"], json!("sqlite plus live"));
+        assert_eq!(a1["status"], json!("running"));
+        assert!(a1["updated_at"].as_f64().unwrap() > 100.0);
+
+        let a2 = rows.iter().find(|r| r["agent_id"] == json!("a2")).unwrap();
+        assert_eq!(a2["session_id"], json!("s2"));
+        assert_eq!(a2["n_messages"], json!(1));
+        assert_eq!(a2["first_prompt"], json!("live only task"));
+        assert_eq!(a2["lastMessage"], json!("live only text"));
+        assert_eq!(a2["status"], json!("running"));
+
+        // The read model is not a parallel implementation: its rows are the
+        // same JSON rows that the push diff emitted for these agents.
+        let changed = push["changed"].as_array().unwrap();
+        assert!(changed.iter().any(|row| row == a1));
+        assert!(changed.iter().any(|row| row == a2));
+
+        let filtered = model.list_json(Some("s2"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["agent_id"], json!("a2"));
     }
 
     #[test]
