@@ -1,0 +1,53 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'index.js'
+      - 'devin-tab.json'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # the gnu toolchain (pinned by backend/rust-toolchain.toml) links
+      # windows-sys raw-dylib import libraries with dlltool, which rustup
+      # does not ship; the runner's MSYS2 MinGW installation does
+      - name: Locate dlltool for the gnu linker
+        shell: pwsh
+        run: |
+          $bin = 'C:\msys64\mingw64\bin'
+          if (Test-Path "$bin\dlltool.exe") { Add-Content $env:GITHUB_PATH $bin }
+          else { Add-Content $env:GITHUB_PATH 'C:\msys64\usr\bin' }
+
+      - name: Build backend
+        working-directory: backend
+        run: cargo build --release
+
+      - name: Package plugin zip
+        shell: pwsh
+        run: |
+          $ver = "0.1.$env:GITHUB_RUN_NUMBER"
+          New-Item -ItemType Directory -Force staging | Out-Null
+          Copy-Item index.js staging/
+          Copy-Item backend/target/release/subagents-tab.exe staging/
+          $manifest = Get-Content devin-tab.json -Raw | ConvertFrom-Json
+          $manifest | Add-Member -NotePropertyName version -NotePropertyValue $ver -Force
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content staging/devin-tab.json -Encoding utf8
+          Compress-Archive -Path staging\* -DestinationPath SubAgents-Tab.zip -Force
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: v0.1.${{ github.run_number }}
+          files: SubAgents-Tab.zip
