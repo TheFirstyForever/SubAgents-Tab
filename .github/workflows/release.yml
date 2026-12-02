@@ -19,19 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # the gnu toolchain (pinned by backend/rust-toolchain.toml) links
-      # windows-sys raw-dylib import libraries with dlltool, which rustup
-      # does not ship; the runner's MSYS2 MinGW installation does
-      - name: Locate dlltool for the gnu linker
-        shell: pwsh
-        run: |
-          $bin = 'C:\msys64\mingw64\bin'
-          if (Test-Path "$bin\dlltool.exe") { Add-Content $env:GITHUB_PATH $bin }
-          else { Add-Content $env:GITHUB_PATH 'C:\msys64\usr\bin' }
-
+      # rust-toolchain.toml pins the gnu toolchain for local dev machines
+      # without MSVC; runners have MSVC preinstalled, which needs neither
+      # dlltool nor gcc — drop the pin and build with the native default
       - name: Build backend
         working-directory: backend
-        run: cargo build --release
+        run: |
+          Remove-Item rust-toolchain.toml -Force
+          cargo build --release
 
       - name: Package plugin zip
         shell: pwsh
