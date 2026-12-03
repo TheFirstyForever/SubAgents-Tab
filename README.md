@@ -17,9 +17,9 @@ SubAgents-Tab answers those questions in one persistent tab. It reads Devin's lo
 
 ## Screenshot
 
-> Screenshot placeholder. Add a current capture at `docs/screenshot.png` and it will render here.
+![SubAgents-Tab showing live subagent activity: running agents on top, finished below](docs/screenshot.png)
 
-![SubAgents-Tab showing live subagent activity](docs/screenshot.png)
+![All-in view: every running subagent in its own live mini window, finished ones behind the bottom strip](docs/screenshot-allin.png)
 
 ## Features
 
