@@ -2,7 +2,7 @@
 
 **English version: [README.md](README.md)**
 
-SubAgents-Tab — пользовательская вкладка для Devin Desktop, которая выводит живой поток активности субагентов в отдельную боковую панель. Она показывает, какие субагенты выполняются, какие завершились и какие выглядят зависшими — без ручного разбора сессий и постоянного обновления списка.
+SubAgents-Tab: пользовательская вкладка для Devin Desktop, которая выводит живой поток активности субагентов в отдельную боковую панель. Она показывает, какие субагенты выполняются, какие завершились и какие выглядят зависшими, без ручного разбора сессий и постоянного обновления списка.
 
 ## Какую проблему решает проект
 
@@ -64,7 +64,7 @@ Devin Desktop renderer                 DevinTabAPI daemon                    Sub
 - Devin Desktop с локальной базой сессий `%APPDATA%\devin\cli\sessions.db`.
 - Установленная и рабочая платформа DevinTabAPI: <https://github.com/TheFirstyForever/DevinTabAPI>
 - Rust stable. Репозиторий содержит `backend/rust-toolchain.toml`, который на Windows выбирает `stable-x86_64-pc-windows-gnu`.
-- На Windows — MinGW-w64 toolchain, доступный в `PATH`. Он нужен для компиляции встроенной SQLite C-библиотеки, используемой `rusqlite`, и для линковки Rust-бинаря GNU target.
+- На Windows нужен MinGW-w64 toolchain, доступный в `PATH`. Он нужен для компиляции встроенной SQLite C-библиотеки, используемой `rusqlite`, и для линковки Rust-бинаря GNU target.
 - Git Bash или эквивалентная shell-среда, если команды копирования ниже используются без изменений.
 
 ### 1. Соберите backend
@@ -106,7 +106,7 @@ cp backend/target/release/subagents-tab.exe ~/.devin/tabs/subagents-tab/
 └── subagents-tab.exe
 ```
 
-`devin-tab-api.d.ts` — это документация типов SDK для разработки; во время выполнения файл не требуется.
+`devin-tab-api.d.ts` содержит документацию типов SDK для разработки; во время выполнения файл не требуется.
 
 ### 3. Запустите или перезапустите платформу
 
@@ -170,11 +170,11 @@ Runtime-конфигурация объявляется в `devin-tab.json`. Т�
 | Лимит обхода цепочки для summaries | 400 узлов | Ограничивает работу при построении snapshot списка. |
 | Лимит обхода цепочки для details | 2000 узлов | Ограничивает работу для полного детального вида. |
 
-Язык интерфейса хранится в `localStorage` под ключом `dta-subagents-lang` и может быть `en` или `ru`. Выбранный режим просмотра хранится под ключом `dta-subagents-viewmode` и может быть `list` или `allin`.
+Язык интерфейса хранится в `localStorage` под ключом `dta-subagents-lang` и может быть `en` или `ru`. Выбранный режим просмотра лежит под ключом `dta-subagents-viewmode` и может быть `list` или `allin`.
 
 ## Краткий справочник протокола
 
-SubAgents-Tab реализует backend-сторону протокола демона DevinTabAPI. Полный транспортный контракт — envelope-маршрутизация, подписки, повторное подключение, namespacing id и коды ошибок — документирован в репозитории платформы: <https://github.com/TheFirstyForever/DevinTabAPI>
+SubAgents-Tab реализует backend-сторону протокола демона DevinTabAPI. Полный транспортный контракт (envelope-маршрутизация, подписки, повторное подключение, namespacing id и коды ошибок) документирован в репозитории платформы: <https://github.com/TheFirstyForever/DevinTabAPI>
 
 Факты о локальном транспорте:
 
@@ -189,7 +189,7 @@ SubAgents-Tab реализует backend-сторону протокола де�
 |---|---|---|---|
 | `subagents.list` | `{ "sessionId"?: string }` | `{ "agents": AgentSummary[] }` | Без `sessionId` возвращает агентов всех сессий. Ошибки базы дают пустой список и не завершают backend. |
 | `subagents.getDetails` | `{ "sessionId": string, "subagentId": string }` | `{ "messages": MessageNode[] }` | Возвращает восстановленную цепочку от старых сообщений к новым. Неизвестные id или отсутствующие params возвращают JSON-RPC ошибку `-32602`. |
-| `subagents.cancel` | `{ "sessionId": string, "subagentId": string }` | — | Сейчас не поддерживается; возвращает ошибку `-32601` с явным сообщением. |
+| `subagents.cancel` | `{ "sessionId": string, "subagentId": string }` | нет | Сейчас не поддерживается; возвращает ошибку `-32601` с явным сообщением. |
 
 ### Push-канал
 
@@ -267,7 +267,7 @@ Smoke-тест проверяет ready handshake, фильтрацию спис
 
 - Клиент применяет Trusted Types. Не используйте `innerHTML`, `outerHTML` или `DOMParser`; создавайте UI через `createElement` и `textContent`.
 - SDK-модули могут отсутствовать или внедряться лениво. Проверяйте каждую возможность `context.*` перед использованием.
-- Frontend не должен опрашивать демон polling'ом. Используйте первичный invoke plus подписку `subagents:update`; единственная периодическая frontend-работа — косметическое обновление относительных timestamp'ов.
+- Frontend не должен опрашивать демон polling'ом. Используйте первичный invoke plus подписку `subagents:update`; единственная периодическая frontend-работа: косметическое обновление относительных timestamp'ов.
 - Комментарии в коде и API-документация должны быть только на английском.
 
 ## Участие в разработке
@@ -284,7 +284,7 @@ Issues и pull requests приветствуются. Делайте измен�
 
 ## Лицензия
 
-SubAgents-Tab — свободное программное обеспечение под GNU General Public License, либо версии 3, либо, по вашему выбору, любой более поздней версии.
+SubAgents-Tab распространяется как свободное программное обеспечение под GNU General Public License, либо версии 3, либо, по вашему выбору, любой более поздней версии.
 
 Copyright (C) 2025 TheFirstyForever
 

@@ -2,7 +2,7 @@
 
 **Русская версия: [README.ru.md](README.ru.md)**
 
-SubAgents-Tab is a custom tab for Devin Desktop that streams live subagent activity into a dedicated side panel. It shows which subagents are running, which have completed, and which appear stalled — without manually scanning sessions or repeatedly refreshing a list.
+SubAgents-Tab is a custom tab for Devin Desktop that streams live subagent activity into a dedicated side panel. It shows which subagents are running, which have completed, and which appear stalled without manually scanning sessions or repeatedly refreshing a list.
 
 ## The problem it solves
 
@@ -174,7 +174,7 @@ The interface language is stored in `localStorage` under `dta-subagents-lang` an
 
 ## Protocol reference summary
 
-SubAgents-Tab implements the backend side of the DevinTabAPI daemon protocol. The full transport contract — envelope routing, subscriptions, reconnect behavior, id namespacing, and error codes — is documented in the platform repository: <https://github.com/TheFirstyForever/DevinTabAPI>
+SubAgents-Tab implements the backend side of the DevinTabAPI daemon protocol. The full transport contract (envelope routing, subscriptions, reconnect behavior, id namespacing, and error codes) is documented in the platform repository: <https://github.com/TheFirstyForever/DevinTabAPI>
 
 Local transport facts:
 
@@ -189,7 +189,7 @@ Local transport facts:
 |---|---|---|---|
 | `subagents.list` | `{ "sessionId"?: string }` | `{ "agents": AgentSummary[] }` | Without `sessionId`, returns agents across all sessions. Database errors produce an empty list rather than killing the backend. |
 | `subagents.getDetails` | `{ "sessionId": string, "subagentId": string }` | `{ "messages": MessageNode[] }` | Returns the reconstructed chain oldest-first. Unknown ids or missing params return JSON-RPC error `-32602`. |
-| `subagents.cancel` | `{ "sessionId": string, "subagentId": string }` | — | Currently unsupported; returns error `-32601` with an explicit message. |
+| `subagents.cancel` | `{ "sessionId": string, "subagentId": string }` | none | Currently unsupported; returns error `-32601` with an explicit message. |
 
 ### Push channel
 
