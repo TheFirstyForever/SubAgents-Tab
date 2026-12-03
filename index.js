@@ -45,6 +45,11 @@
       noDaemonData: 'No connection to the daemon — subagent data unavailable',
       detailsLoadFailed: 'Failed to load subagent data',
       completedToast: 'Subagent completed: {x}',
+      modeToAllin: 'All-in view: every active subagent at once',
+      modeToList: 'List view',
+      finishedBar: 'finished · {n}',
+      allinEmpty: 'No active subagents — finished ones are below',
+      openFullView: 'Open full view',
     },
     ru: {
       flag: '🇷🇺',
@@ -77,6 +82,11 @@
       noDaemonData: 'Нет связи с демоном — данные субагента недоступны',
       detailsLoadFailed: 'Не удалось загрузить данные субагента',
       completedToast: 'Субагент завершён: {x}',
+      modeToAllin: 'Режим «все сразу»: все активные субагенты одновременно',
+      modeToList: 'Вид списком',
+      finishedBar: 'завершённые · {n}',
+      allinEmpty: 'Нет активных субагентов — завершённые внизу',
+      openFullView: 'Открыть полный обзор',
     },
   };
 
@@ -92,6 +102,18 @@
   function setLang(v) {
     lang = v;
     try { window.localStorage && window.localStorage.setItem(LANG_KEY, v); } catch (_) {}
+  }
+
+  var MODE_KEY = 'dta-subagents-viewmode';
+  function readViewMode() {
+    try {
+      var v = window.localStorage && window.localStorage.getItem(MODE_KEY);
+      if (v === 'allin' || v === 'list') return v;
+    } catch (_) {}
+    return 'list';
+  }
+  function saveViewMode(v) {
+    try { window.localStorage && window.localStorage.setItem(MODE_KEY, v); } catch (_) {}
   }
 
   // dictionary lookup with a tiny {placeholder} substitution;
@@ -334,7 +356,14 @@
       if (fresh) currentSessionId = fresh;
       return currentSessionId;
     }
-    var state = { view: 'list', agent: null, agents: [], messages: [], daemonDead: false, expanded: {} };
+    var state = { view: readViewMode(), home: readViewMode(), agent: null, agents: [], messages: [], daemonDead: false, expanded: {} };
+    // all-in mode: per-agent message chains, keyed by session\x00agent — fetched
+    // in parallel for every running agent so each mini window streams live
+    var allinChains = {};
+    var allinLoaded = {};
+    function agentKey(a) {
+      return String(a && a.session_id) + '\x00' + String(a && a.agent_id);
+    }
     // last successfully loaded detail chain — lets the insert-into-chat button reuse
     // already-fetched data after the user returns to the list
     var detailsCache = { session_id: null, agent_id: null, messages: [] };
@@ -648,7 +677,7 @@
         loadChain(state.agent, function () {
           if (state.view === 'chat') render();
         });
-      } else if (state.view === 'list') {
+      } else if (state.view === 'list' || state.view === 'allin') {
         render();
       }
     }
@@ -683,44 +712,60 @@
     }
 
     // ---------- scroll preservation ----------
+    // multi-box capture: every scroller is keyed by its data-view, so the
+    // all-in grid can preserve each mini chat's position independently
     function capScroll() {
-      var box = root.querySelector('.sv-scroll');
-      if (!box) return null;
-      return {
-        view: box.getAttribute('data-view'),
-        top: box.scrollTop,
-        atBottom: box.scrollHeight - box.scrollTop - box.clientHeight < 40,
-      };
+      var out = {};
+      var boxes = root.querySelectorAll('.sv-scroll');
+      for (var i = 0; i < boxes.length; i++) {
+        var b = boxes[i];
+        out[b.getAttribute('data-view') || '?'] = {
+          top: b.scrollTop,
+          atBottom: b.scrollHeight - b.scrollTop - b.clientHeight < 40,
+        };
+      }
+      return out;
     }
 
     function applyScroll(box, target) {
       box.scrollTop = target === 'bottom' ? box.scrollHeight : target;
     }
 
+    // chat-like scrollers stick to the bottom while the user is there;
+    // list-like ones just restore their previous offset
+    function chatLikeScroll(key) {
+      return key === 'chat' || (key && key.indexOf('allin:') === 0);
+    }
+
     function restoreScroll(st, mode) {
-      var box = root.querySelector('.sv-scroll');
-      if (!box) return;
-      var target = null;
-      if (mode === 'bottom') target = 'bottom';
-      else if (!st || st.view !== box.getAttribute('data-view')) {
-        // fresh view: chat opens pinned to the latest activity, list starts at top
-        if (state.view === 'chat') target = 'bottom';
+      var boxes = root.querySelectorAll('.sv-scroll');
+      for (var i = 0; i < boxes.length; i++) {
+        (function (box) {
+          var key = box.getAttribute('data-view') || '?';
+          var prev = st && st[key];
+          var target = null;
+          if (mode === 'bottom' && chatLikeScroll(key)) target = 'bottom';
+          else if (!prev) {
+            // fresh scroller: chats open pinned to the latest activity, lists start at top
+            if (chatLikeScroll(key)) target = 'bottom';
+          }
+          else if (mode === 'preserve') target = prev.top;
+          // auto: hold the bottom only if the user was already there
+          else target = (chatLikeScroll(key) && prev.atBottom) ? 'bottom' : prev.top;
+          if (target === null) return;
+          applyScroll(box, target);
+          // The scrollbox is rebuilt fresh every render: assigning scrollTop before
+          // the browser's first layout pass clamps it back to 0 — re-apply across
+          // the next frames so the position survives layout settling.
+          var tries = 0;
+          function again() {
+            if (!box.isConnected) return;
+            applyScroll(box, target);
+            if (++tries < 4) requestAnimationFrame(again);
+          }
+          requestAnimationFrame(again);
+        })(boxes[i]);
       }
-      else if (mode === 'preserve') target = st.top;
-      // auto: hold the bottom only if the user was already there
-      else target = (state.view === 'chat' && st.atBottom) ? 'bottom' : st.top;
-      if (target === null) return;
-      applyScroll(box, target);
-      // The scrollbox is rebuilt fresh every render: assigning scrollTop before
-      // the browser's first layout pass clamps it back to 0 — re-apply across
-      // the next frames so the position survives layout settling.
-      var tries = 0;
-      function again() {
-        if (!box.isConnected) return;
-        applyScroll(box, target);
-        if (++tries < 4) requestAnimationFrame(again);
-      }
-      requestAnimationFrame(again);
     }
 
     // ---------- shared bits ----------
@@ -884,6 +929,26 @@
         setLang(lang === 'en' ? 'ru' : 'en');
         render();
       });
+      // view-mode toggle — same visual language as the language flag: a small
+      // header button switching between the classic list and the all-in grid
+      var inAllin = state.view === 'allin';
+      var modeBtn = h('button',
+        'cursor:pointer;border:1px solid var(--dta-border);border-radius:5px;padding:0 6px;' +
+        'font-size:13px;line-height:1.5;background:transparent;color:var(--dta-fg)',
+        inAllin ? '☰' : '▦',
+        { title: inAllin ? t('modeToList') : t('modeToAllin') });
+      modeBtn.addEventListener('mouseenter', function () { modeBtn.style.background = 'var(--dta-hover)'; });
+      modeBtn.addEventListener('mouseleave', function () { modeBtn.style.background = 'transparent'; });
+      modeBtn.addEventListener('click', function () {
+        var next = inAllin ? 'list' : 'allin';
+        state.view = next;
+        state.home = next;
+        saveViewMode(next);
+        render();
+        if (next === 'allin') refreshAllinChains(function () {
+          if (state.view === 'allin') render();
+        });
+      });
       var counts = { running: 0, stalled: 0, done: 0 };
       for (var i = 0; i < state.agents.length; i++) {
         counts[statusInfo(state.agents[i]).key]++;
@@ -903,6 +968,7 @@
         'flex:none;display:flex;align-items:center;gap:8px;padding:6px 12px;' +
         'border-bottom:1px solid var(--dta-border)', [
         flag,
+        modeBtn,
         h('div', 'flex:1;min-width:0'),
         countKids.length ? h('div', 'flex:none;font-size:11px;color:var(--dta-muted);white-space:nowrap', countKids) : null,
       ]);
@@ -929,6 +995,155 @@
       return h('div', 'display:flex;flex-direction:column;flex:1;min-height:0', [renderListHeader(), box]);
     }
 
+    // ---------- all-in view: every running agent in its own live mini window ----------
+
+    // parallel chain loader for the grid: one getDetails per running agent,
+    // plus pruning of entries whose agents left the running set — memory stays bounded
+    function refreshAllinChains(cb) {
+      var active = state.agents.filter(isActive);
+      var live = {};
+      for (var i = 0; i < active.length; i++) live[agentKey(active[i])] = true;
+      for (var k in allinChains) {
+        if (!live[k]) { delete allinChains[k]; delete allinLoaded[k]; }
+      }
+      if (!hasRpc() || !active.length) { cb && cb(); return; }
+      var pending = active.length;
+      function oneDone() {
+        pending--;
+        if (pending <= 0) cb && cb();
+      }
+      active.forEach(function (a) {
+        var key = agentKey(a);
+        rpcInvoke('subagents.getDetails', {
+          sessionId: a.session_id,
+          subagentId: a.agent_id,
+        }).then(function (d) {
+          state.daemonDead = false;
+          allinChains[key] = extractMessages(d);
+          allinLoaded[key] = true;
+          oneDone();
+        }).catch(function () { oneDone(); });
+      });
+    }
+
+    // one mini window: compact header + independently scrolling live chat,
+    // rendering messages with the very same blocks the full chat view uses
+    function miniWindow(a) {
+      var key = agentKey(a);
+      var info = statusInfo(a);
+      var msgs = allinChains[key] || [];
+      var ns = key + '\x01'; // collapse states must not collide across windows
+
+      function openFull() {
+        state.view = 'chat';
+        state.agent = a;
+        // warm start: paint the already-streamed chain instantly, the refetch
+        // fills in whatever arrived since the last grid refresh
+        state.messages = allinChains[key] || [];
+        render('bottom');
+        loadChain(a, function () {
+          if (state.view === 'chat') render();
+        });
+      }
+
+      var openBtn = h('button',
+        'cursor:pointer;border:none;border-radius:5px;padding:0 5px;font-size:13px;line-height:1.4;' +
+        'background:transparent;color:var(--dta-muted);flex:none', '⤢',
+        { title: t('openFullView') });
+      openBtn.addEventListener('mouseenter', function () {
+        openBtn.style.background = 'var(--dta-hover)';
+        openBtn.style.color = 'var(--dta-fg)';
+      });
+      openBtn.addEventListener('mouseleave', function () {
+        openBtn.style.background = 'transparent';
+        openBtn.style.color = 'var(--dta-muted)';
+      });
+      openBtn.addEventListener('click', function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        openFull();
+      });
+
+      var lastTs = msgs.length ? msgs[msgs.length - 1].ts : 0;
+      var head = h('div',
+        'flex:none;display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:pointer;' +
+        'border-bottom:1px solid var(--dta-border);min-width:0', [
+        statusDot(info.color, info.glow),
+        h('span', 'font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0',
+          a.first_prompt || a.agent_id),
+        lastTs ? h('span', 'flex:none;font-size:10px;color:var(--dta-muted)', hhmm(lastTs)) : null,
+        openBtn,
+      ]);
+      head.addEventListener('click', function () { openFull(); });
+
+      var msgsBox = h('div', 'flex:1;min-height:0;overflow-y:auto;padding:4px 8px', null,
+        { class: 'sv-scroll', 'data-view': 'allin:' + key });
+      if (!msgs.length) {
+        msgsBox.appendChild(h('div', 'padding:16px;text-align:center;font-size:12px;color:var(--dta-muted)',
+          allinLoaded[key] ? t('emptyResult') : t('loading')));
+      }
+      for (var i = 0; i < msgs.length; i++) {
+        var node = msgNode(msgs[i], ns);
+        if (node) msgsBox.appendChild(node);
+      }
+
+      return h('div',
+        'display:flex;flex-direction:column;height:340px;min-width:0;overflow:hidden;' +
+        'border:1px solid var(--dta-border);border-radius:8px;background:var(--dta-card)',
+        [head, msgsBox]);
+    }
+
+    // the thin bottom strip: finished/stalled agents stay hidden behind it until
+    // clicked — then they unfold downward as plain list cards inside the common scroll
+    function finishedAccordion(finished) {
+      var key = 'allin:finished';
+      var open = isOpen(key, false);
+      var bar = h('div',
+        'margin-top:10px;display:flex;align-items:center;justify-content:center;gap:6px;' +
+        'padding:3px 8px;cursor:pointer;user-select:none;border:1px solid var(--dta-border);' +
+        'border-radius:6px;font-size:11px;color:var(--dta-muted);background:var(--dta-card)', [
+        triangle(open),
+        h('span', null, t('finishedBar', { n: finished.length })),
+      ]);
+      bar.addEventListener('mouseenter', function () { bar.style.background = 'var(--dta-hover)'; });
+      bar.addEventListener('mouseleave', function () { bar.style.background = 'var(--dta-card)'; });
+      bar.addEventListener('click', function () { toggleKey(key, false); });
+      var wrap = h('div', 'flex:none', [bar]);
+      if (open) {
+        var list = h('div', 'padding-top:8px');
+        for (var i = 0; i < finished.length; i++) {
+          list.appendChild(agentCard(finished[i]));
+        }
+        wrap.appendChild(list);
+      }
+      return wrap;
+    }
+
+    function renderAllin() {
+      var box = h('div', 'flex:1;min-height:0;overflow-y:auto;padding:12px', null,
+        { class: 'sv-scroll', 'data-view': 'allin' });
+      if (!state.agents.length) {
+        box.appendChild(h('div', 'padding:24px;text-align:center;font-size:13px;color:var(--dta-muted)',
+          state.daemonDead ? t('noDaemonConnection') : t('noAgents')));
+      } else {
+        var active = state.agents.filter(isActive);
+        var finished = state.agents.filter(function (a) { return !isActive(a); });
+        if (active.length) {
+          var grid = h('div', 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start');
+          for (var i = 0; i < active.length; i++) {
+            grid.appendChild(miniWindow(active[i]));
+          }
+          box.appendChild(grid);
+        } else {
+          box.appendChild(h('div', 'padding:20px;text-align:center;font-size:13px;color:var(--dta-muted)',
+            t('allinEmpty')));
+        }
+        if (finished.length) {
+          box.appendChild(finishedAccordion(finished));
+        }
+      }
+      return h('div', 'display:flex;flex-direction:column;flex:1;min-height:0', [renderListHeader(), box]);
+    }
+
     // ---------- chat view: per-activity blocks ----------
 
     // user prompt — right-aligned tinted bubble
@@ -941,10 +1156,10 @@
 
     // thinking/reasoning — italic, dimmed, collapsible with a one-line preview;
     // short thoughts default to expanded, long ones to collapsed
-    function thinkingBlock(m) {
+    function thinkingBlock(m, ns) {
       var text = m.thinking || '';
       if (!text) return null;
-      var key = 'n' + m.node + ':think';
+      var key = (ns || '') + 'n' + m.node + ':think';
       var long = countLines(text) > 2 || text.length > 200;
       var dflt = !long;
       var open = isOpen(key, dflt);
@@ -964,7 +1179,7 @@
     }
 
     // one tool invocation: accent name + argument gist; long args collapse into a pre body
-    function toolCallBlock(m, tc, idx) {
+    function toolCallBlock(m, tc, idx, ns) {
       var name = tcName(tc);
       var args = tcArgs(tc);
       var json = argsToJson(args); // pretty-printed, for the expanded body
@@ -972,7 +1187,7 @@
       if (typeof args === 'string') compact = args;
       else if (args != null) { try { compact = JSON.stringify(args); } catch (_) { compact = String(args); } }
       var gist = summarizeArgs(name, args);
-      var key = 'n' + m.node + ':tc' + idx;
+      var key = (ns || '') + 'n' + m.node + ':tc' + idx;
       var collapsible = compact.length > 120 || compact.indexOf('\n') !== -1;
 
       var boxCss = 'margin:4px 0;border:1px solid var(--dta-border);border-radius:6px;' +
@@ -1008,9 +1223,9 @@
     }
 
     // tool result: compact answer block; long output shows first ~3 lines + expand toggle
-    function toolResultBlock(m) {
+    function toolResultBlock(m, ns) {
       var content = m.content || '';
-      var key = 'n' + m.node + ':res';
+      var key = (ns || '') + 'n' + m.node + ':res';
       var lines = countLines(content);
       var long = lines > 3 || content.length > 300;
       var name = toolNameFromId(m.tool_call_id) || 'tool';
@@ -1059,10 +1274,10 @@
       return box;
     }
 
-    function assistantBlock(m) {
+    function assistantBlock(m, ns) {
       var wrap = h('div', 'margin:6px 0');
       var empty = true;
-      var th = thinkingBlock(m);
+      var th = thinkingBlock(m, ns);
       if (th) { wrap.appendChild(th); empty = false; }
       if (m.content) {
         wrap.appendChild(h('div', 'font-size:13px;white-space:pre-wrap;word-break:break-word;padding:2px 0',
@@ -1071,18 +1286,18 @@
       }
       if (m.tool_calls && m.tool_calls.length) {
         for (var i = 0; i < m.tool_calls.length; i++) {
-          wrap.appendChild(toolCallBlock(m, m.tool_calls[i] || {}, i));
+          wrap.appendChild(toolCallBlock(m, m.tool_calls[i] || {}, i, ns));
         }
         empty = false;
       }
       return empty ? null : wrap;
     }
 
-    function msgNode(m) {
+    function msgNode(m, ns) {
       var role = m.role || '';
       if (role === 'user') return userBlock(m);
-      if (role === 'assistant') return assistantBlock(m);
-      if (role === 'tool') return toolResultBlock(m);
+      if (role === 'assistant') return assistantBlock(m, ns);
+      if (role === 'tool') return toolResultBlock(m, ns);
       if (!m.content) return null;
       return h('div', 'margin:6px 0;font-size:12px;color:var(--dta-muted);white-space:pre-wrap', m.content);
     }
@@ -1096,9 +1311,12 @@
       back.addEventListener('mouseenter', function () { back.style.background = 'var(--dta-hover)'; });
       back.addEventListener('mouseleave', function () { back.style.background = 'transparent'; });
       back.addEventListener('click', function () {
-        state.view = 'list';
+        state.view = state.home || 'list';
         state.agent = null;
         render();
+        if (state.view === 'allin') refreshAllinChains(function () {
+          if (state.view === 'allin') render();
+        });
       });
 
       var lastTs = msgs.length ? msgs[msgs.length - 1].ts : 0;
@@ -1146,11 +1364,12 @@
       if (dead) return;
       var st = capScroll();
       clearRoot();
-      if (state.daemonDead && !state.agents.length && state.view === 'list') {
+      if (state.daemonDead && !state.agents.length && state.view !== 'chat') {
         root.appendChild(renderDaemonDead());
         return;
       }
-      root.appendChild(state.view === 'chat' ? renderChat() : renderList());
+      root.appendChild(state.view === 'chat' ? renderChat() :
+        state.view === 'allin' ? renderAllin() : renderList());
       restoreScroll(st, mode || 'auto');
     }
 
@@ -1167,10 +1386,12 @@
           currentSessionId = (ns && ns.id != null) ? ns.id : null;
           // the push filter reads currentSessionId live, so "re-subscribing the
           // filter" is just the reassignment above — the channel stays the same
-          state.view = 'list';
+          state.view = state.home || 'list';
           state.agent = null;
           state.messages = [];
           state.agents = [];
+          allinChains = {};
+          allinLoaded = {};
           detailsCache.session_id = null;
           detailsCache.agent_id = null;
           detailsCache.messages = [];
@@ -1217,6 +1438,9 @@
     loadList(function () {
       updateBadgeAndStatus();
       render();
+      if (state.view === 'allin') refreshAllinChains(function () {
+        if (!dead && state.view === 'allin') render();
+      });
     });
 
     // cosmetic tick: keeps the relative timestamps ("N min ago") honest
@@ -1248,8 +1472,8 @@
       return hash;
     }
 
-    function messagesFingerprint() {
-      var m = state.messages || [];
+    function messagesFingerprint(list) {
+      var m = list || state.messages || [];
       // honest content hash over EVERY message: catches streaming appends,
       // intermediate edits and same-length replacements alike. Cost is a few
       // ms even for large chains — negligible at 2 polls/sec
@@ -1272,6 +1496,17 @@
       return h;
     }
 
+    // combined fingerprint for the all-in grid: agent rows plus every loaded chain —
+    // a re-render happens only when something visible actually changed
+    function allinFingerprint() {
+      var fp = '' + agentsFingerprint();
+      var keys = Object.keys(allinChains).sort();
+      for (var i = 0; i < keys.length; i++) {
+        fp += '#' + keys[i] + '=' + messagesFingerprint(allinChains[keys[i]]);
+      }
+      return fp;
+    }
+
     var pollInFlight = false;
     timers.push(setInterval(function () {
       if (dead || pollInFlight) return;
@@ -1289,6 +1524,18 @@
             if (messagesFingerprint() + '#' + agentsFingerprint() !== beforeChat) {
               updateBadgeAndStatus();
               if (state.view === 'chat') render();
+            }
+          });
+        });
+      } else if (state.view === 'allin') {
+        var beforeAllin = allinFingerprint();
+        loadList(function () {
+          refreshAllinChains(function () {
+            finish();
+            if (dead) return;
+            if (allinFingerprint() !== beforeAllin) {
+              updateBadgeAndStatus();
+              if (state.view === 'allin') render();
             }
           });
         });
