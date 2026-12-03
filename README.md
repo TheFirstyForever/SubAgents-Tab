@@ -27,6 +27,7 @@ SubAgents-Tab answers those questions in one persistent tab. It reads Devin's lo
 - **Clear lifecycle statuses.** Agents are grouped and counted as **active**, **completed**, or **stalled**. A non-final agent with no database activity for 20 minutes is marked stalled; a 60-second timer re-evaluates this even when no database write occurs.
 - **Tab badge counter.** The tab strip badge shows the number of currently running subagents and clears itself when none are running.
 - **Detailed execution view.** Selecting an agent opens its message chain, including user prompts, assistant messages, thinking blocks, tool calls, and tool results with collapsible long output.
+- **All-in view mode.** A header button switches the list into a grid of mini windows: every running subagent gets its own window streaming its message chain live, two windows per row, each scrolling independently. Finished and stalled agents stay hidden behind a thin bottom strip that unfolds into the familiar card list inside the common scroll. Clicking a mini window header opens that agent's full view, and the back button returns to whichever mode you came from. The mode choice persists in `localStorage`.
 - **Insert into chat.** A dedicated button copies the subagent's latest final assistant answer into the Devin chat composer without sending it.
 - **Alt+S hotkey.** The tab registers an `Alt+S` shortcut intended to focus the Subagents tab. In current DevinTabAPI hosts, real tab activation may be host-dependent; the implementation falls back to focusing the tab container.
 - **English/Russian UI toggle.** The flag button switches the interface language immediately and persists the choice in `localStorage`. English is the default.
@@ -125,7 +126,8 @@ Then reload or restart Devin Desktop according to the DevinTabAPI platform instr
 4. Use the collapse controls to expand or hide long thinking blocks, tool arguments, and tool results.
 5. Click **Insert into chat** on an agent card to copy that agent's latest final assistant answer into the chat composer. Review or edit it before sending; the button never sends the message automatically.
 6. Click the flag button in the list header to switch between English and Russian. The selection persists across restarts.
-7. Press `Alt+S` to use the registered focus shortcut when supported by the host.
+7. Click the ▦ button next to the flag to switch between the list and the all-in view. In all-in mode every active agent is visible at once in its own mini window, each scrolling independently; finished and stalled agents unfold from the thin strip at the bottom. To pick up mode changes on an already open tab, just close and reopen it. Restarting the client is not needed.
+8. Press `Alt+S` to use the registered focus shortcut when supported by the host.
 
 If the panel reports that the daemon is unavailable, start `devin-tab-cli daemon`. The tab retries automatically every few seconds; the manual retry button is also available.
 
@@ -168,7 +170,7 @@ Operational constants are compiled into the backend rather than exposed in the m
 | Chain walk limit for summaries | 400 nodes | Bounds work for list snapshots. |
 | Chain walk limit for details | 2000 nodes | Bounds work for a full detail view. |
 
-The interface language is stored in `localStorage` under `dta-subagents-lang` and can be `en` or `ru`.
+The interface language is stored in `localStorage` under `dta-subagents-lang` and can be `en` or `ru`. The chosen view mode is stored under `dta-subagents-viewmode` and can be `list` or `allin`.
 
 ## Protocol reference summary
 
